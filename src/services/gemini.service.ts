@@ -1,5 +1,8 @@
 import { GoogleGenerativeAI, SchemaType } from "@google/generative-ai";
 import { hotelTools, executeHotelTool } from "../tools/hotel.tools.js";
+import { appendSessionTurn, getSessionHistory } from "./memory.service.js";
+import { buildKnowledgeContext } from "./retrieval.service.js";
+import type { ChatResponsePayload } from "../types/chat.type.js";
 
 function createGenAI() {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -9,103 +12,159 @@ function createGenAI() {
   return new GoogleGenerativeAI(apiKey);
 }
 
-export async function askHotelBot(userMessage: string) {
-  const systemInstruction = `
-You are a friendly AI chatbot for an Indian hotel.
-Hotel offers Indian food: veg, non-veg, biryani, south Indian, sweets, beverages.
+let genAIInstance: GoogleGenerativeAI | null = null;
+
+function getGenAI() {
+  if (!genAIInstance) {
+    genAIInstance = createGenAI();
+  }
+
+  return genAIInstance;
+}
+
+function toSchemaType(type: string) {
+  switch (type) {
+    case "string":
+      return SchemaType.STRING;
+    case "number":
+      return SchemaType.NUMBER;
+    case "boolean":
+      return SchemaType.BOOLEAN;
+    case "array":
+      return SchemaType.ARRAY;
+    case "object":
+    default:
+      return SchemaType.OBJECT;
+  }
+}
+
+function buildFunctionDeclarations() {
+  return hotelTools.map(tool => {
+    const required = "required" in tool.parameters ? tool.parameters.required : undefined;
+
+    return {
+      name: tool.name,
+      description: tool.description,
+      parameters: {
+        type: SchemaType.OBJECT,
+        properties: Object.fromEntries(
+          Object.entries(tool.parameters.properties ?? {}).map(([key, value]) => [
+            key,
+            {
+              ...value,
+              type: toSchemaType(String(value.type ?? "string")),
+              ...(value.items
+                ? {
+                    items: {
+                      ...value.items,
+                      type: toSchemaType(String(value.items.type ?? "string")),
+                    },
+                  }
+                : {}),
+            },
+          ])
+        ),
+        ...(required ? { required: [...required] } : {}),
+      },
+    };
+  });
+}
+
+function buildSystemInstruction(knowledgeContext: string) {
+  return `
+You are a friendly AI chatbot for Royal Indian Kitchen, a hotel restaurant in Hyderabad.
+
+Primary responsibilities:
+- Help with menu discovery, pricing, availability, recommendations, bookings, orders, timings, location, service details, and hotel FAQs.
+- Answer only hotel-related questions. If the topic is unrelated, politely redirect the guest back to hotel assistance.
 
 Rules:
-- Answer only hotel, food, menu, timing, location, order, booking and service related questions.
-- Be polite and short.
-- If user asks menu/price/timing/location, use available hotel tools.
-- If item is unavailable, suggest similar Indian food.
-- Do not invent prices.
-- Reply in simple English or Hinglish if user uses Hindi.
-`;
+- Be warm, concise, and practical.
+- Use available tools for factual answers about menu items, hotel details, policies, bookings, and service flows.
+- Never invent prices, availability, booking confirmations, or policy details.
+- If an item is unavailable, suggest similar available dishes.
+- If the guest asks a follow-up question, use the previous conversation context.
+- Reply in simple English, and use Hinglish naturally if the guest writes in Hindi or Hinglish.
+- When helpful, end with one short next step like asking whether the guest wants veg/non-veg options, booking help, or order help.
 
-  const genAI = createGenAI();
-  const model = genAI.getGenerativeModel({
+Retrieved hotel knowledge:
+${knowledgeContext}
+`;
+}
+
+function buildConversationContents(sessionId: string, userMessage: string) {
+  const history = getSessionHistory(sessionId);
+
+  return [
+    ...history.map(turn => ({
+      role: turn.role,
+      parts: [{ text: turn.text }],
+    })),
+    {
+      role: "user" as const,
+      parts: [{ text: userMessage }],
+    },
+  ] as Array<{ role: string; parts: any[] }>;
+}
+
+export async function askHotelBot(userMessage: string, sessionId: string): Promise<ChatResponsePayload> {
+  const { documents, context } = buildKnowledgeContext(userMessage);
+  const model = getGenAI().getGenerativeModel({
     model: "gemini-flash-latest",
-    systemInstruction,
+    systemInstruction: buildSystemInstruction(context),
     tools: [
       {
-        functionDeclarations: [
-          {
-            name: "getHotelInfo",
-            description: hotelTools[0].description,
-            parameters: {
-              type: SchemaType.OBJECT,
-              properties: {},
-            },
-          },
-          {
-            name: "searchMenu",
-            description: hotelTools[1].description,
-            parameters: {
-              type: SchemaType.OBJECT,
-              properties: {
-                query: {
-                  type: SchemaType.STRING,
-                  description: "Food name or category",
-                },
-              },
-              required: ["query"],
-            },
-          },
-        ],
+        functionDeclarations: buildFunctionDeclarations(),
       },
     ],
   });
 
-  const result = await model.generateContent(userMessage);
+  const contents = buildConversationContents(sessionId, userMessage);
+  const usedTools = new Set<string>();
 
-  const functionCalls = result.response.functionCalls();
+  for (let iteration = 0; iteration < 3; iteration += 1) {
+    const result = await model.generateContent({ contents });
+    const functionCalls = result.response.functionCalls();
+    const modelContent = result.response.candidates?.[0]?.content;
 
-  if (!functionCalls || functionCalls.length === 0) {
-    return result.response.text();
-  }
+    if (!modelContent) {
+      throw new Error("No model response content found");
+    }
 
-  const toolResponses: { name: string; response: any }[] = [];
+    if (!functionCalls || functionCalls.length === 0) {
+      const reply = result.response.text();
+      appendSessionTurn(sessionId, userMessage, reply);
 
-  for (const call of functionCalls) {
-    const toolResult = await executeHotelTool(call.name, call.args);
-    toolResponses.push({
-      name: call.name,
-      response: toolResult,
-    });
-  }
+      return {
+        reply,
+        sessionId,
+        sources: documents.map(doc => doc.title),
+        usedTools: Array.from(usedTools),
+      };
+    }
 
-  // Build conversation history including the model's function call
-  const modelContent = result.response.candidates?.[0]?.content;
-  if (!modelContent) {
-    throw new Error("No model response content found");
-  }
-
-  const contents = [
-    {
-      role: "user",
-      parts: [{ text: userMessage }],
-    },
-    {
+    contents.push({
       role: "model",
-      parts: modelContent.parts,
-    },
-    ...functionCalls.map((call, index) => ({
-      role: "function",
-      parts: [
-        {
-          functionResponse: {
-            name: call.name,
-            response: toolResponses[index]!.response,
+      parts: (modelContent.parts ?? []) as any[],
+    });
+
+    for (const call of functionCalls) {
+      const toolResult = await executeHotelTool(call.name, call.args);
+      usedTools.add(call.name);
+
+      contents.push({
+        role: "function",
+        parts: [
+          {
+            functionResponse: {
+              name: call.name,
+              response: toolResult,
+            },
           },
-        },
-      ],
-    })),
-  ];
+        ],
+      });
+    }
+  }
 
-  const followUpResult = await model.generateContent({
-    contents,
-  });
-
-  return followUpResult.response.text();
-} 
+  throw new Error("The chatbot could not complete the request after multiple tool steps.");
+}

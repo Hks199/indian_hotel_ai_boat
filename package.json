@@ -4,8 +4,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "nodemon --exec tsx src/index.ts",
-    "dev:quiet": "nodemon --exec \"node --disable-warning=MetadataLookupWarning\" --exec tsx src/index.ts",
+    "dev": "tsx watch src/index.ts",
+    "dev:quiet": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js"
   },
